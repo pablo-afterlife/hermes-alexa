@@ -28,6 +28,20 @@ STRINGS = {
         "fallback": "Não entendi. Pode repetir?",
         "deferred": "Tô vendo. Já te aviso por aqui.",
         "unavailable": "O Hermes não está disponível agora.",
+        "reset": "Beleza, começamos uma conversa nova. O que você quer pedir pro Hermes?",
+    },
+    "es": {
+        "launch": "¡Hola! ¿Qué quieres pedirle a Hermes?",
+        "reprompt": "Dime.",
+        "more": "¿Algo más?",
+        "empty": "¿Qué quieres pedirle a Hermes?",
+        "help": ("Solo dime lo que necesitas, por ejemplo: pídele a Hermes Agent que resuma mis correos. "
+                 "Si tarda, te aviso aquí cuando esté listo. ¿Qué quieres pedir?"),
+        "stop": "Hasta luego.",
+        "fallback": "No te he entendido. ¿Puedes repetirlo?",
+        "deferred": "Estoy en ello. Te aviso por aquí.",
+        "unavailable": "Hermes no está disponible ahora mismo.",
+        "reset": "Vale, empezamos una conversación nueva. ¿Qué quieres pedirle a Hermes?",
     },
     "en": {
         "launch": "Hi! What do you want to ask Hermes?",
@@ -40,10 +54,55 @@ STRINGS = {
         "fallback": "Sorry, I didn't get that. Can you say it again?",
         "deferred": "On it. I'll let you know here.",
         "unavailable": "Hermes is not available right now.",
+        "reset": "Okay, starting a new conversation. What do you want to ask Hermes?",
     },
 }
 
 _STOP = {"AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.NoIntent"}
+
+# Said on its own, any of these starts a fresh Hermes conversation (the gateway's /new).
+# Compared after _normalize, so accents, case and punctuation do not matter.
+_RESET_PHRASES = frozenset({
+    # es
+    "nueva conversacion", "conversacion nueva", "empieza una conversacion nueva",
+    "empieza una nueva conversacion", "empezar una conversacion nueva", "empieza de cero",
+    "empezar de cero", "empecemos de cero", "empieza de nuevo", "borra la conversacion",
+    "olvida la conversacion", "reinicia la conversacion",
+    # pt
+    "nova conversa", "conversa nova", "comeca uma conversa nova", "comeca uma nova conversa",
+    "comecar de novo", "comeca de novo", "recomecar", "apaga a conversa",
+    # en
+    "new conversation", "start a new conversation", "start over", "start fresh",
+    "reset the conversation", "clear the conversation",
+})
+# Lead-in words dropped before matching: articles (Alexa writes "una" as "1"), politeness and
+# verbs, so "inicia 1 nueva conversación" or "por favor empieza una conversación nueva" match.
+_LEAD_INS = frozenset({
+    "1", "una", "un", "uma", "um", "a", "la", "el", "por", "favor", "please",
+    "inicia", "inicie", "iniciar", "empieza", "empiece", "empezar", "comienza", "comience",
+    "comenzar", "abre", "abra", "abrir", "crea", "cree", "crear", "haz", "quiero", "otra",
+    "comeca", "comece", "comecar", "cria", "quero", "outra",
+    "start", "begin", "open", "make", "another",
+})
+
+
+def _normalize(text: str) -> str:
+    plain = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    words = re.sub(r"[^a-z0-9 ]+", " ", plain.lower()).split()
+    return " ".join(words)
+
+
+def is_reset(text: str) -> bool:
+    """The whole request asks for a new conversation: a reset phrase, optionally after lead-in
+    words ("inicia 1 nueva conversación"). Anything after the phrase makes it a normal request."""
+    words = _normalize(text).split()
+    if " ".join(words) in _RESET_PHRASES:
+        return True
+    while words and words[0] in _LEAD_INS:
+        words = words[1:]
+        if " ".join(words) in _RESET_PHRASES:
+            return True
+    return False
 
 
 def say(locale: str, key: str) -> str:
@@ -60,7 +119,7 @@ def short_id(prefix: str, raw: str) -> str:
 class Turn:
     """One Alexa request, reduced to what the adapter needs."""
 
-    kind: str  # launch | ask | empty | help | stop | fallback | ended | other
+    kind: str  # launch | ask | reset | empty | help | stop | fallback | ended | other
     text: str
     chat_id: str  # one conversation per Echo
     user_id: str
@@ -88,7 +147,7 @@ def parse(request: dict[str, Any]) -> Turn:
         name = intent.get("name")
         if name == ASK_INTENT:
             text = str(((intent.get("slots") or {}).get(ASK_SLOT) or {}).get("value") or "").strip()
-            kind = "ask" if text else "empty"
+            kind = ("reset" if is_reset(text) else "ask") if text else "empty"
         elif name in _STOP:
             kind = "stop"
         elif name == "AMAZON.HelpIntent":

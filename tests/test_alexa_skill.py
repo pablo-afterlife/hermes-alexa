@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 from alexa_fakes import alexa_request
 
-from alexa_plugin.alexa_skill import MAX_SPEECH_CHARS, parse, response, short_id, speakable
+import json
+from pathlib import Path
+
+from alexa_plugin.alexa_skill import (MAX_SPEECH_CHARS, STRINGS, parse, response, say, short_id,
+                                       speakable)
 
 
 @pytest.mark.parametrize("request_, kind, text", [
@@ -20,6 +24,26 @@ from alexa_plugin.alexa_skill import MAX_SPEECH_CHARS, parse, response, short_id
 def test_parse_kinds(request_, kind, text):
     turn = parse(request_)
     assert (turn.kind, turn.text) == (kind, text)
+
+
+@pytest.mark.parametrize("text", [
+    "nueva conversación", "Nueva conversación.", "una conversación nueva", "empieza de cero",
+    "nova conversa", "começar de novo", "Start over", "a new conversation",
+    # as Alexa transcribes Spanish: "una" comes back as "1"
+    "1 nueva conversación", "inicie 1 nueva conversación", "por favor empieza una conversación nueva",
+    "otra conversación nueva",
+])
+def test_asking_for_a_new_conversation_is_a_reset(text):
+    assert parse(alexa_request(text=text)).kind == "reset"
+
+
+@pytest.mark.parametrize("text", [
+    "busca una nueva conversación entre Sánchez y Feijóo", "qué es una conversación nueva",
+    "empieza de cero el contador", "new conversation starters",
+    "inicie 1 nueva conversación con mi jefe en Teams", "1 conversación",
+])
+def test_a_request_that_only_mentions_a_new_conversation_goes_to_hermes(text):
+    assert parse(alexa_request(text=text)).kind == "ask"
 
 
 def test_ids_are_short_and_stable():
@@ -53,3 +77,38 @@ def test_long_answers_are_cut_at_a_sentence():
     text = "Frase curta aqui. " * 1000
     out = speakable(text)
     assert len(out) <= MAX_SPEECH_CHARS and out.endswith(".")
+
+
+def test_spanish_strings_have_the_same_keys_as_english_and_portuguese():
+    assert set(STRINGS["es"]) == set(STRINGS["en"]) == set(STRINGS["pt"])
+    assert all(STRINGS["es"].values())
+
+
+@pytest.mark.parametrize("locale, lang", [("es-ES", "es"), ("es-MX", "es"), ("pt-BR", "pt")])
+def test_say_picks_the_language_of_the_locale(locale, lang):
+    assert say(locale, "stop") == STRINGS[lang]["stop"]
+
+
+SKILL_DIR = Path(__file__).resolve().parents[1] / "skill"
+
+
+def test_es_model_mirrors_pt_br_structure():
+    load = lambda n: json.loads((SKILL_DIR / "interactionModels/custom" / n).read_text(  # noqa: E731
+        encoding="utf-8"))["interactionModel"]["languageModel"]
+    es, pt = load("es-ES.json"), load("pt-BR.json")
+    assert es["invocationName"] == "mi asistente"
+    intent = es["intents"][0]
+    assert intent["name"] == "PedidoIntent"
+    assert intent["slots"] == [{"name": "pedido", "type": "PEDIDO"}]
+    assert "{pedido}" in intent["samples"]
+    assert all("{pedido}" in s for s in intent["samples"])
+    assert [i["name"] for i in es["intents"]] == [i["name"] for i in pt["intents"]]
+    assert [t["name"] for t in es["types"]] == [t["name"] for t in pt["types"]]
+    assert len(es["types"][0]["values"]) == len(pt["types"][0]["values"])
+
+
+def test_manifest_has_es_locale_and_country():
+    pub = json.loads((SKILL_DIR / "skill.json").read_text(encoding="utf-8"))[
+        "manifest"]["publishingInformation"]
+    assert pub["locales"]["es-ES"]["name"] == "Mi asistente"
+    assert "ES" in pub["distributionCountries"]

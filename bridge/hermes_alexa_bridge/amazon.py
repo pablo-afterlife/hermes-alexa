@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,9 +22,44 @@ from aioamazondevices.const.metadata import SEQUENCE_BATCH_DELAY
 from aioamazondevices.structures import AmazonDevice, AmazonSaveDataConfig
 
 LOGIN_FILE = "login-data.json"
+SITE_ENV = "HERMES_ALEXA_SITE"
 DEVICE_MAP_FILE = "skill-devices.json"
 HISTORY_SLACK_MS = 60_000
 _LIB_LOGGER = "aioamazondevices"
+
+
+def secure_dir(path: Path) -> None:
+    """Create ``path`` private to the user (POSIX only; permissions are a no-op on Windows)."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` readable by the owner only (0o600 on POSIX)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    if os.name != "nt":
+        os.chmod(path, 0o600)  # os.open's mode is ignored when the file already existed
+
+
+def normalize_site(value: str) -> str:
+    """``es`` / ``amazon.es`` / ``www.amazon.es`` / ``https://www.amazon.es`` -> the site URL."""
+    v = value.strip().lower().rstrip("/")
+    if not v:
+        raise AlexaError("Empty Amazon site.")
+    v = v.removeprefix("https://").removeprefix("http://").removeprefix("www.")
+    v = v.removeprefix("amazon.")
+    if v in ("us", "com"):
+        return "https://www.amazon.com"
+    if v == "uk":
+        v = "co.uk"
+    if v == "jp":
+        v = "co.jp"
+    if not v.replace(".", "").isalpha():
+        raise AlexaError(f"Unrecognised Amazon site: {value!r} (try 'es' or 'amazon.es').")
+    return f"https://www.amazon.{v}"
 
 
 class AlexaError(Exception):
@@ -123,7 +159,7 @@ class AlexaAccount:
 
     def _new_api(self, session: ClientSession, email: str, password: str,
                  login_data: dict[str, Any] | None) -> AmazonEchoApi:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        secure_dir(self.data_dir)
         return AmazonEchoApi(session, email, password,
                              save_data=AmazonSaveDataConfig(path=self.data_dir),
                              login_data=login_data)
@@ -132,6 +168,8 @@ class AlexaAccount:
         """Log in from the saved session. Raises NotLoggedIn if there is none."""
         if not self.login_file.exists():
             raise NotLoggedIn("No Amazon session yet. Run: hermes alexa login")
+        if os.name != "nt":
+            os.chmod(self.login_file, 0o600)  # tighten files written by older versions
         stored = json.loads(self.login_file.read_text(encoding="utf-8"))
         self._email, self._login_data = stored["email"], stored["login_data"]
         self._saved_snapshot = json.dumps(self._login_data, sort_keys=True)
@@ -141,22 +179,76 @@ class AlexaAccount:
         await self.refresh_devices()
 
     async def login_interactive(self, session: ClientSession, email: str, password: str,
-                                otp_code: str) -> None:
+                                otp_code: str, site: str | None = None,
+                                ask_code=None) -> None:
+        """Log in. An empty ``otp_code`` with ``ask_code`` waits for an SMS code instead."""
         api = self._new_api(session, email, password, None)
+        if site:
+            self._select_site(api, site)
+        if ask_code is not None:
+            from .sms_login import install as install_sms_login
+
+            install_sms_login(api.login, ask_code, debug_dir=self.data_dir, otp_code=otp_code)
         self._login_data = await api.login.login_mode_interactive(otp_code)
         self._email, self._api = email, api
         self._persist()
         await self.refresh_devices()
+
+    @staticmethod
+    def _select_site(api: AmazonEchoApi, site: str) -> None:
+        """Start the interactive login on another Amazon site (e.g. ``https://www.amazon.es``).
+
+        aioamazondevices 17.2.11 has no country argument: a fresh login always starts on
+        www.amazon.com and only switches to the account's own site afterwards. Passing
+        ``login_data={"site": ...}`` is not an option (it makes the library look for a stored
+        device serial). So we set the library's own country state before logging in; this
+        touches private attributes, hence the guard and test_library_contract.
+        """
+        state = getattr(api, "_session_state_data", None)
+        setter = getattr(state, "country_specific_data", None)
+        if setter is None:
+            raise AlexaError("This aioamazondevices version cannot select the Amazon site.")
+        site_url = normalize_site(site)
+        setter(site_url)
+        AlexaAccount._localize_oauth_url(api, site_url)
+
+    @staticmethod
+    def _localize_oauth_url(api: AmazonEchoApi, site_url: str) -> None:
+        """Make the sign-in URL valid on a non-.com site.
+
+        The library always builds it with ``openid.return_to=https://www.amazon.com/...`` and
+        ``openid.assoc_handle=amzn_dp_project_dee_ios``; amazon.es answers 404 to that. It
+        needs the return address on its own domain and the handle suffixed with the country
+        (``amzn_dp_project_dee_ios_es``), checked against amazon.es on 2026-12-08.
+        """
+        if site_url.endswith("amazon.com"):
+            return
+        login = getattr(api, "login", None)
+        original = getattr(login, "_build_oauth_url", None)
+        if original is None:
+            raise AlexaError("This aioamazondevices version cannot select the Amazon site.")
+        country = site_url.rsplit(".", 1)[-1]
+        handle = "amzn_dp_project_dee_ios"
+
+        def build(*args: Any, **kwargs: Any) -> Any:
+            url = original(*args, **kwargs)
+            text = str(url)
+            text = text.replace("return_to=https://www.amazon.com/", f"return_to={site_url}/")
+            text = text.replace(f"assoc_handle={handle}&", f"assoc_handle={handle}_{country}&")
+            if text.endswith(f"assoc_handle={handle}"):
+                text += f"_{country}"
+            return type(url)(text, encoded=True) if hasattr(url, "human_repr") else text
+
+        login._build_oauth_url = build
 
     def _persist(self) -> None:
         """Save the session when the library changed it (it refreshes tokens in place)."""
         snapshot = json.dumps(self._login_data, sort_keys=True)
         if snapshot == self._saved_snapshot:
             return
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        secure_dir(self.data_dir)
         tmp = self.login_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"email": self._email, "login_data": self._login_data}),
-                       encoding="utf-8")
+        write_private(tmp, json.dumps({"email": self._email, "login_data": self._login_data}))
         tmp.replace(self.login_file)
         self._saved_snapshot = snapshot
 
@@ -197,9 +289,9 @@ class AlexaAccount:
         if known.get(key) == serial:
             return
         known[key] = serial
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        secure_dir(self.data_dir)
         tmp = self.device_map_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(known, indent=2), encoding="utf-8")
+        write_private(tmp, json.dumps(known, indent=2))
         tmp.replace(self.device_map_file)
 
     async def resolve_skill_device(self, key: str, since_ms: int | None = None) -> Device:
